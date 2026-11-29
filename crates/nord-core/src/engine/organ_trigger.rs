@@ -110,23 +110,34 @@ impl Stage4Engine {
 
     /// Advances the trigger delays by one sample and starts the notes that reached their trigger.
     pub(super) fn tick_organ_trigger(&mut self) {
-        if self.organ_trigger.active == 0 {
-            return;
+        tick(
+            &mut self.organ_trigger,
+            &mut self.organ_a,
+            &mut self.organ_b,
+        );
+    }
+}
+
+/// One sample of the trigger delays: the notes that reached their trigger start on their organ
+/// layer. The free-function form lets the block-parallel organ task (`parallel/`) run it with the
+/// organ layers alone, in the same per-frame order as [`Stage4Engine::render_frame_multi`].
+pub(super) fn tick(trigger: &mut OrganTrigger, organ_a: &mut OrganLayer, organ_b: &mut OrganLayer) {
+    if trigger.active == 0 {
+        return;
+    }
+    for i in 0..PENDING {
+        let p = &mut trigger.pending[i];
+        if p.left == 0 {
+            continue;
         }
-        for i in 0..PENDING {
-            let p = &mut self.organ_trigger.pending[i];
-            if p.left == 0 {
-                continue;
-            }
-            p.left -= 1;
-            if p.left == 0 {
-                let fire = *p;
-                self.organ_trigger.active -= 1;
-                if fire.layer == LayerId::OrganA as u8 {
-                    self.organ_a.note_on_with_gain(fire.note, fire.gain);
-                } else {
-                    self.organ_b.note_on_with_gain(fire.note, fire.gain);
-                }
+        p.left -= 1;
+        if p.left == 0 {
+            let fire = *p;
+            trigger.active -= 1;
+            if fire.layer == LayerId::OrganA as u8 {
+                organ_a.note_on_with_gain(fire.note, fire.gain);
+            } else {
+                organ_b.note_on_with_gain(fire.note, fire.gain);
             }
         }
     }

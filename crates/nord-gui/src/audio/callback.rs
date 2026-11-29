@@ -3,6 +3,10 @@
 //! Per callback: drain the command queue, render every frame, publish telemetry, then record the
 //! timings and the output level in the [`AudioMeter`]. No allocation, lock or I/O here
 //! (`.agents/rules/dsp-and-realtime.md`); `Instant::now` is a clock read, not a syscall that blocks.
+//!
+//! With a [`RenderPool`] (`--render-threads`, D251) the frames of a device buffer are rendered as
+//! blocks through `Stage4Engine::render_block_parallel` (bit-identical to the per-frame path), in
+//! pieces of at most `MAX_BLOCK_FRAMES`, from a block buffer allocated with the pool.
 
 use super::garbage::{Bin, Garbage};
 use super::meter::{AudioMeter, BlockSample, BlockStats};
@@ -10,7 +14,7 @@ use super::priority::boost_current_thread;
 use super::{apply_audio_command, AudioCommand};
 use crossbeam_channel::Receiver;
 use nord_core::bench::STANDALONE_MASTER_VOL;
-use nord_core::engine::Stage4Engine;
+use nord_core::engine::{RenderPool, Stage4Engine, MAX_BLOCK_FRAMES};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -28,6 +32,10 @@ pub struct AudioCallback {
     last_start: Option<Instant>,
     /// Where spent program boxes and replaced sound banks go instead of being freed here.
     bin: Bin,
+    /// Block-parallel render (D251): the workers, with a block buffer of [`MAX_BLOCK_FRAMES`]
+    /// four-output frames allocated next to them. `None`: `render_frame` per frame.
+    pool: Option<RenderPool>,
+    block: Vec<[f32; 4]>,
 }
 
 impl AudioCallback {
@@ -47,7 +55,21 @@ impl AudioCallback {
             boost_enabled: true,
             last_start: None,
             bin: Bin::inline(),
+            pool: None,
+            block: Vec::new(),
         }
+    }
+
+    /// Renders through `pool` (`--render-threads`), blocks of up to [`MAX_BLOCK_FRAMES`] frames.
+    pub fn with_render_pool(mut self, pool: RenderPool) -> Self {
+        self.block = vec![[0.0; 4]; MAX_BLOCK_FRAMES];
+        self.pool = Some(pool);
+        self
+    }
+
+    /// Threads that render: the callback thread plus the pool's workers.
+    pub fn render_threads(&self) -> usize {
+        1 + self.pool.as_ref().map_or(0, RenderPool::workers)
     }
 
     /// Routes values the callback would free to `bin` (a reaper thread), see `garbage.rs`.
@@ -85,11 +107,28 @@ impl AudioCallback {
         let mut stats = BlockStats::default();
         let clamped_before = self.engine.master_bus.clamped_frames;
         let vol = self.master_vol;
-        for frame in data.chunks_mut(self.channels) {
-            let [l, r] = self.engine.render_frame();
-            let (l, r) = (l * vol, r * vol);
-            stats.push(l, r);
-            write(self.channels, l, r, frame);
+        let channels = self.channels;
+        match self.pool.as_mut() {
+            Some(pool) => {
+                for chunk in data.chunks_mut(channels * self.block.len().max(1)) {
+                    let frames = (chunk.len() / channels).min(self.block.len());
+                    let out = &mut self.block[..frames];
+                    self.engine.render_block_parallel(pool, out);
+                    for (frame, q) in chunk.chunks_mut(channels).zip(out.iter()) {
+                        let (l, r) = (q[0] * vol, q[1] * vol);
+                        stats.push(l, r);
+                        write(channels, l, r, frame);
+                    }
+                }
+            }
+            None => {
+                for frame in data.chunks_mut(channels) {
+                    let [l, r] = self.engine.render_frame();
+                    let (l, r) = (l * vol, r * vol);
+                    stats.push(l, r);
+                    write(channels, l, r, frame);
+                }
+            }
         }
         let t2 = Instant::now();
         self.engine.publish_telemetry();
@@ -193,6 +232,37 @@ mod tests {
         let s = cb.meter.snapshot();
         assert!(s.peak > 0.0 && s.peak.is_finite());
         assert!(s.worst_drain_ms > 0.0);
+    }
+
+    #[test]
+    fn the_block_parallel_callback_writes_the_same_samples_as_the_per_frame_one() {
+        let (serial, tx_s) = callback(2);
+        let mut serial = serial.with_thread_boost(false);
+        let (parallel, tx_p) = callback(2);
+        let mut parallel = parallel
+            .with_thread_boost(false)
+            .with_render_pool(RenderPool::new(2));
+        assert_eq!((serial.render_threads(), parallel.render_threads()), (1, 3));
+        for tx in [&tx_s, &tx_p] {
+            for n in [48, 55, 60, 64, 67] {
+                tx.send(AudioCommand::Midi(MidiEvent::NoteOn {
+                    channel: 0,
+                    note: n,
+                    velocity: 120,
+                }))
+                .unwrap();
+            }
+        }
+        // Longer than one block buffer, so the callback renders it in two pieces.
+        let mut a = vec![0i16; 2 * (MAX_BLOCK_FRAMES + 700)];
+        let mut b = a.clone();
+        serial.run(&mut a, render_frame_to_i16);
+        parallel.run(&mut b, render_frame_to_i16);
+        assert!(a.iter().any(|&s| s != 0), "the chord is audible");
+        assert_eq!(a, b, "bit-identical output");
+        let (sa, sb) = (serial.meter.snapshot(), parallel.meter.snapshot());
+        assert_eq!((sa.frames, sa.peak), (sb.frames, sb.peak));
+        assert_eq!(sa.frames as usize, MAX_BLOCK_FRAMES + 700);
     }
 
     #[test]

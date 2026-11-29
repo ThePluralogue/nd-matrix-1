@@ -49,6 +49,7 @@ mod morph_clip;
 mod organ_modes;
 mod organ_trigger;
 mod output_routing;
+pub mod parallel;
 mod pedal_assign;
 mod pedals;
 mod preset_capture;
@@ -117,6 +118,7 @@ mod tests_sharing;
 mod tests_telemetry;
 
 pub use organ_modes::model_shares_vibrato;
+pub use parallel::{PoolStats, RenderPool, MAX_BLOCK_FRAMES};
 pub use sharing::FxSharing;
 
 /// Complete 7-layer Nord Stage 4 real-time DSP engine.

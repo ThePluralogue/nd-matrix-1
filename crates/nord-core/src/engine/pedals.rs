@@ -386,17 +386,27 @@ impl Stage4Engine {
         }
     }
 
-    /// Applies Swell to the two Organ layer outputs; a no-op at the default full-swell position.
-    pub(super) fn apply_organ_swell(&self, raw: &mut [[f32; 2]; 7]) {
-        let gains = [
+    /// Swell gains of Organ A and B for this frame (`1.0` at the default full-swell position).
+    pub(super) fn organ_swell_gains(&self) -> [f32; 2] {
+        [
             self.pedals.organ_swell_gain(self.organ_a.model),
             self.pedals.organ_swell_gain(self.organ_b.model),
-        ];
-        for (frame, gain) in raw.iter_mut().zip(gains) {
-            if gain != 1.0 {
-                frame[0] *= gain;
-                frame[1] *= gain;
-            }
+        ]
+    }
+
+    /// Applies Swell to the two Organ layer outputs; a no-op at the default full-swell position.
+    pub(super) fn apply_organ_swell(&self, raw: &mut [[f32; 2]; 7]) {
+        apply_swell_gains(&mut raw[..2], self.organ_swell_gains());
+    }
+}
+
+/// Scales the organ frames `raw[0..2]` by `gains` where a gain is not exactly `1.0`. Shared by the
+/// serial render and the block-parallel organ task (`parallel/`).
+pub(super) fn apply_swell_gains(raw: &mut [[f32; 2]], gains: [f32; 2]) {
+    for (frame, gain) in raw.iter_mut().zip(gains) {
+        if gain != 1.0 {
+            frame[0] *= gain;
+            frame[1] *= gain;
         }
     }
 }

@@ -1,12 +1,54 @@
 //! The per-frame render of `Stage4Engine`: layers, FX racks, rotary bus, output routing, master.
 //!
-//! Split out of `mod.rs` so the four-output mix (see `output_routing.rs`) has room. With the default
+//! Split out of `mod.rs` so the four-output mix (see `output_routing.rs`) has room. The per-frame
+//! steps are helpers (`setup_synth_frame`, `layer_bus` / `route_layer` / `finish_frame`) so the
+//! opt-in block-parallel render (`parallel/`, D251) runs the very same arithmetic. With the default
 //! routing every source feeds outputs 1-2 in the order of the previous stereo mix, so the Main
 //! pair is bit-identical (`output_routing::tests::default_routing_is_bit_identical_to_the_stereo_mix`
 //! and the render hash tests).
 
-use super::output_routing::LAYER_SOURCE;
+use super::output_routing::{OutChoice, LAYER_SOURCE};
 use super::*;
+
+/// Per-layer post-FX signals summed into the four outputs and the shared rotary of one frame.
+/// Built by [`Stage4Engine::layer_bus`], fed by [`Stage4Engine::route_layer`] in layer order and
+/// finished by [`Stage4Engine::finish_frame`]; the serial path and the block-parallel path
+/// (`parallel/`) share these three steps, which keeps them bit-identical.
+pub(super) struct LayerBus {
+    dest: [OutChoice; super::output_routing::OUTPUT_SOURCES],
+    acc: [f32; 4],
+    rot_in: f32,
+    rot_used: bool,
+}
+
+/// Per-frame morph work of one Synth layer before its render (Morphing Matrix cutoff through the
+/// OS v1.66 14 Hz .. 32 kHz curve, Osc Env pitch flag, the D159 synth morph slots). Shared by the
+/// serial render and the block-parallel synth tasks.
+pub(super) fn setup_synth_frame(
+    synth: &mut SynthLayer,
+    cutoff: &MorphParameter,
+    morph: &mut crate::synth_morph::SynthMorphSet,
+    ctrl: &MorphControllers,
+    firmware_morph: bool,
+    osc_env: bool,
+) {
+    if cutoff.delta_wheel.abs() > 1e-5
+        || cutoff.delta_pedal.abs() > 1e-5
+        || cutoff.delta_aftertouch.abs() > 1e-5
+    {
+        let norm = cutoff.evaluate(ctrl);
+        let norm = if firmware_morph {
+            crate::synth_morph::sender_norm(norm)
+        } else {
+            norm
+        };
+        synth.cutoff_hz = crate::cbin::cutoff_norm_to_hz(norm);
+    }
+    synth.osc_env_fw_pitch = osc_env;
+    if firmware_morph {
+        morph.apply_with(ctrl, synth, osc_env);
+    }
+}
 
 impl Stage4Engine {
     /// Renders one frame of all four physical outputs `[1, 2, 3, 4]`. Outputs 1-2 are the Main
@@ -17,42 +59,22 @@ impl Stage4Engine {
         self.tick_organ_trigger();
         self.sync_synth_clock();
 
-        // Opt-in firmware weights `v / 128` (D159); the default keeps `v / 127`.
-        let ctrl = if self.firmware_morph {
-            self.morph_controllers.firmware_weighted()
-        } else {
-            self.morph_controllers
-        };
-        // Apply Morphing Matrix to Synth filter cutoffs via OS v1.66 14 Hz .. 32 kHz curve
-        for i in 0..3 {
-            let m = &self.synth_cutoff_morph[i];
-            if m.delta_wheel.abs() > 1e-5
-                || m.delta_pedal.abs() > 1e-5
-                || m.delta_aftertouch.abs() > 1e-5
-            {
-                let norm = m.evaluate(&ctrl);
-                let norm = if self.firmware_morph {
-                    crate::synth_morph::sender_norm(norm)
-                } else {
-                    norm
-                };
-                let cut = crate::cbin::cutoff_norm_to_hz(norm);
-                match i {
-                    0 => self.synth_a.cutoff_hz = cut,
-                    1 => self.synth_b.cutoff_hz = cut,
-                    _ => self.synth_c.cutoff_hz = cut,
-                }
-            }
-        }
-
+        let ctrl = self.frame_controllers();
         let osc_env = self.synth_osc_env_morph && self.firmware_morph;
-        self.synth_a.osc_env_fw_pitch = osc_env;
-        self.synth_b.osc_env_fw_pitch = osc_env;
-        self.synth_c.osc_env_fw_pitch = osc_env;
-        if self.firmware_morph {
-            self.synth_morph[0].apply_with(&ctrl, &mut self.synth_a, osc_env);
-            self.synth_morph[1].apply_with(&ctrl, &mut self.synth_b, osc_env);
-            self.synth_morph[2].apply_with(&ctrl, &mut self.synth_c, osc_env);
+        for i in 0..3 {
+            let synth = match i {
+                0 => &mut self.synth_a,
+                1 => &mut self.synth_b,
+                _ => &mut self.synth_c,
+            };
+            setup_synth_frame(
+                synth,
+                &self.synth_cutoff_morph[i],
+                &mut self.synth_morph[i],
+                &ctrl,
+                self.firmware_morph,
+                osc_env,
+            );
         }
 
         let mut raw_layers = [
@@ -70,36 +92,81 @@ impl Stage4Engine {
         self.mix_outputs(raw_layers, &ctrl)
     }
 
+    /// The morph controller weights of this frame: opt-in firmware weights `v / 128` (D159); the
+    /// default keeps `v / 127`.
+    pub(super) fn frame_controllers(&self) -> MorphControllers {
+        if self.firmware_morph {
+            self.morph_controllers.firmware_weighted()
+        } else {
+            self.morph_controllers
+        }
+    }
+
     /// FX racks, faders, rotary bus, routing, shared reverb, volume pedal and the Main master bus.
     fn mix_outputs(&mut self, raw_layers: [[f32; 2]; 7], ctrl: &MorphControllers) -> [f32; 4] {
-        let dest = self
-            .output_routing
-            .destinations(self.rotary_follow_source());
-        let mut acc = [0.0f32; 4];
-        let mut rot_in = 0.0f32;
-        let mut rot_used = false;
-
+        let mut bus = self.layer_bus();
         for (i, raw) in raw_layers.into_iter().enumerate() {
             self.fx_chains[i].apply_morph(ctrl);
-            let [fx_l, fx_r] = self.fx_chains[i].process_frame_with_bpm(raw, self.master_clock.bpm);
-            let level = self.layer_levels[i].evaluate(ctrl);
-            // organ layers follow the firmware level law `(v / 127)^2` when it is selected
-            let level = match i {
-                0 => self.organ_a.level_law().layer_gain(level),
-                1 => self.organ_b.level_law().layer_gain(level),
-                2 => crate::piano::downstream::layer_gain(level, self.piano_a.firmware_layer_law),
-                3 => crate::piano::downstream::layer_gain(level, self.piano_b.firmware_layer_law),
-                _ => crate::piano::downstream::layer_gain(level, self.synth_layer_law),
-            };
-            let gain = level * self.program_gain;
-            // TO ROTARY (Piano / Synth layers): the mono sum after the fader feeds the shared rotary.
-            if i >= 2 && self.fx_chains[i].amp_cabinet == AmpCabinet::ToRotary {
-                rot_in += 0.5 * (fx_l + fx_r) * gain;
-                rot_used = true;
-                continue;
-            }
-            dest[LAYER_SOURCE[i]].add(&mut acc, fx_l * gain, fx_r * gain);
+            let fx = self.fx_chains[i].process_frame_with_bpm(raw, self.master_clock.bpm);
+            self.route_layer(&mut bus, i, fx, ctrl);
         }
+        self.finish_frame(bus, ctrl)
+    }
+
+    /// An empty [`LayerBus`] with this frame's output destinations.
+    pub(super) fn layer_bus(&self) -> LayerBus {
+        LayerBus {
+            dest: self
+                .output_routing
+                .destinations(self.rotary_follow_source()),
+            acc: [0.0; 4],
+            rot_in: 0.0,
+            rot_used: false,
+        }
+    }
+
+    /// Fader of layer `i` (morphed level through its level law) times the Program Level gain.
+    fn layer_gain(&self, i: usize, ctrl: &MorphControllers) -> f32 {
+        let level = self.layer_levels[i].evaluate(ctrl);
+        // organ layers follow the firmware level law `(v / 127)^2` when it is selected
+        let level = match i {
+            0 => self.organ_a.level_law().layer_gain(level),
+            1 => self.organ_b.level_law().layer_gain(level),
+            2 => crate::piano::downstream::layer_gain(level, self.piano_a.firmware_layer_law),
+            3 => crate::piano::downstream::layer_gain(level, self.piano_b.firmware_layer_law),
+            _ => crate::piano::downstream::layer_gain(level, self.synth_layer_law),
+        };
+        level * self.program_gain
+    }
+
+    /// Adds the post-FX frame of layer `i` to `bus` after its fader: to the outputs it is routed
+    /// to, or to the shared rotary input (`TO ROTARY`, Piano / Synth layers only).
+    pub(super) fn route_layer(
+        &self,
+        bus: &mut LayerBus,
+        i: usize,
+        [fx_l, fx_r]: [f32; 2],
+        ctrl: &MorphControllers,
+    ) {
+        let gain = self.layer_gain(i, ctrl);
+        // TO ROTARY (Piano / Synth layers): the mono sum after the fader feeds the shared rotary.
+        if i >= 2 && self.fx_chains[i].amp_cabinet == AmpCabinet::ToRotary {
+            bus.rot_in += 0.5 * (fx_l + fx_r) * gain;
+            bus.rot_used = true;
+            return;
+        }
+        bus.dest[LAYER_SOURCE[i]].add(&mut bus.acc, fx_l * gain, fx_r * gain);
+    }
+
+    /// Rotary bus, shared reverb, volume pedal, master bus, Mono Output and output trims of one
+    /// frame whose layers were all routed into `bus`.
+    pub(super) fn finish_frame(&mut self, bus: LayerBus, ctrl: &MorphControllers) -> [f32; 4] {
+        let LayerBus {
+            dest,
+            mut acc,
+            rot_in,
+            rot_used,
+        } = bus;
         if rot_used {
             self.rotary_bus.mirror_rotary_settings(&self.organ_a);
             let [rl, rr] = self.rotary_bus.process_external_rotary(rot_in);

@@ -1,7 +1,8 @@
 //! Real-Time Audio Engine Host Thread & CPAL Output Callback & MIDIR Input.
 //!
 //! Submodules: `command` (message enum), `handle` (UI-side sender), `frame` (sample-format
-//! helpers), `callback` (the metered output callback body), `meter` (lock-free underrun meter), `apply` (command dispatch on the DSP thread), `io` (CPAL output + MIDIR input).
+//! helpers), `callback` (the metered output callback body), `meter` (lock-free underrun meter), `apply` (command dispatch on the DSP thread), `io` (CPAL output + MIDIR input),
+//! `threads` (`--render-threads`, the block-parallel render of D251).
 
 mod apply;
 #[cfg(feature = "app")]
@@ -22,6 +23,7 @@ pub mod priority;
 #[cfg(feature = "app")]
 pub mod probe;
 mod standalone;
+pub mod threads;
 
 pub use apply::apply_audio_command;
 pub use callback::apply_realtime;

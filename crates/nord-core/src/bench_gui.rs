@@ -9,7 +9,7 @@
 use crate::bench::{
     fnv1a_f32, BLOCK_FRAMES, FNV_BASIS, KEY_RANGE, SAMPLE_RATE, STANDALONE_MASTER_VOL,
 };
-use crate::engine::Stage4Engine;
+use crate::engine::{RenderPool, Stage4Engine};
 use crate::midi::MidiEvent;
 use crate::render_opts::FirmwareOptions;
 use std::collections::VecDeque;
@@ -34,6 +34,9 @@ pub struct GuiBenchConfig {
     pub repeats: usize,
     /// Firmware options, applied like the GUI's `SetFirmwareOptions`.
     pub options: FirmwareOptions,
+    /// Render threads: `1` is the GUI's per-frame path; more is the block-parallel path with
+    /// `threads - 1` workers next to the rendering thread (`--render-threads`, D251).
+    pub threads: usize,
 }
 
 impl Default for GuiBenchConfig {
@@ -47,6 +50,7 @@ impl Default for GuiBenchConfig {
             churn_every: 0,
             repeats: 1,
             options: FirmwareOptions::default(),
+            threads: 1,
         }
     }
 }
@@ -75,6 +79,8 @@ pub struct GuiBenchReport {
     pub peak: f32,
     /// Timed frames the master bus hard-clamped at plus or minus 1.0 (audible as distortion).
     pub clamped: u64,
+    /// Share of the layer tasks the pool's workers rendered (`0` on the per-frame path).
+    pub worker_share: f64,
 }
 
 /// The engine of `cfg` before any key is pressed.
@@ -157,6 +163,7 @@ pub struct Timed {
     pub hash: u64,
     pub peak: f32,
     pub clamped: u64,
+    pub worker_share: f64,
 }
 
 /// Renders `cfg` once on the engine `setup` leaves and times every block.
@@ -171,6 +178,8 @@ pub fn time_blocks(cfg: GuiBenchConfig, setup: impl FnOnce(&mut Stage4Engine)) -
     let mut pressed = Vec::with_capacity(cfg.blocks);
     let (mut hash, mut peak) = (FNV_BASIS, 0.0f32);
     let mut buf = vec![[0.0f32; 2]; cfg.frames];
+    let mut quad = vec![[0.0f32; 4]; cfg.frames];
+    let mut pool = (cfg.threads > 1).then(|| RenderPool::new(cfg.threads - 1));
     let mut clamp_start = 0;
     for i in 0..cfg.warmup_blocks + cfg.blocks {
         let timed = i >= cfg.warmup_blocks;
@@ -186,10 +195,21 @@ pub fn time_blocks(cfg: GuiBenchConfig, setup: impl FnOnce(&mut Stage4Engine)) -
             }
             note(&mut e, on, true);
         }
-        for f in buf.iter_mut() {
-            let [l, r] = e.render_frame();
-            f[0] = l * STANDALONE_MASTER_VOL;
-            f[1] = r * STANDALONE_MASTER_VOL;
+        match pool.as_mut() {
+            Some(pool) => {
+                e.render_block_parallel(pool, &mut quad);
+                for (f, q) in buf.iter_mut().zip(&quad) {
+                    f[0] = q[0] * STANDALONE_MASTER_VOL;
+                    f[1] = q[1] * STANDALONE_MASTER_VOL;
+                }
+            }
+            None => {
+                for f in buf.iter_mut() {
+                    let [l, r] = e.render_frame();
+                    f[0] = l * STANDALONE_MASTER_VOL;
+                    f[1] = r * STANDALONE_MASTER_VOL;
+                }
+            }
         }
         if timed {
             times.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -198,12 +218,17 @@ pub fn time_blocks(cfg: GuiBenchConfig, setup: impl FnOnce(&mut Stage4Engine)) -
             peak = buf.as_flattened().iter().fold(peak, |p, s| p.max(s.abs()));
         }
     }
+    let worker_share = pool.map_or(0.0, |p| {
+        let s = p.stats();
+        s.worker_tasks as f64 / (s.main_tasks + s.worker_tasks).max(1) as f64
+    });
     Timed {
         times,
         pressed,
         hash,
         peak,
         clamped: e.master_bus.clamped_frames - clamp_start,
+        worker_share,
     }
 }
 
@@ -229,6 +254,7 @@ pub fn report(cfg: GuiBenchConfig, t: Timed) -> GuiBenchReport {
         hash,
         peak,
         clamped,
+        worker_share,
     } = t;
     let deadline_ms = cfg.frames as f64 / f64::from(SAMPLE_RATE) * 1000.0;
     let (worst_index, max_ms) =
@@ -263,12 +289,22 @@ pub fn report(cfg: GuiBenchConfig, t: Timed) -> GuiBenchReport {
         hash,
         peak,
         clamped,
+        worker_share,
     }
 }
 
 /// [`run_with`] on the plain engine.
 pub fn run(cfg: GuiBenchConfig) -> GuiBenchReport {
     run_with(cfg, |_| {})
+}
+
+/// Row label of the render path: the GUI's per-frame path or the block-parallel one.
+pub fn path_label(cfg: &GuiBenchConfig) -> String {
+    if cfg.threads > 1 {
+        format!("render_block path, {} threads", cfg.threads)
+    } else {
+        "render_frame path".into()
+    }
 }
 
 /// One report line.
@@ -349,6 +385,34 @@ mod tests {
                 assert_eq!(c.held.len(), usize::from(keys));
             }
         }
+    }
+
+    #[test]
+    fn the_block_parallel_path_hashes_like_the_per_frame_one() {
+        let serial = run(GuiBenchConfig {
+            keys: 10,
+            ..quick()
+        });
+        let parallel = run(GuiBenchConfig {
+            keys: 10,
+            threads: 3,
+            ..quick()
+        });
+        assert_eq!(serial.hash, parallel.hash);
+        assert_eq!(serial.worker_share, 0.0);
+        assert!(
+            (0.0..=1.0).contains(&parallel.worker_share),
+            "{}",
+            parallel.worker_share
+        );
+        assert_eq!(path_label(&quick()), "render_frame path");
+        assert_eq!(
+            path_label(&GuiBenchConfig {
+                threads: 4,
+                ..quick()
+            }),
+            "render_block path, 4 threads"
+        );
     }
 
     #[test]

@@ -28,10 +28,13 @@ pub fn start_audio_and_midi(active_keys: Arc<[AtomicBool; 128]>) -> AudioHandle 
     let telemetry = handle.telemetry().cell();
     let meter = Arc::clone(handle.meter());
     let argv: Vec<String> = std::env::args().collect();
-    let buffer = buffer_frames_from_args(&argv);
-    let boost = !argv.iter().any(|a| a == "--no-thread-boost");
+    let options = StreamOptions {
+        buffer_frames: buffer_frames_from_args(&argv),
+        boost: !argv.iter().any(|a| a == "--no-thread-boost"),
+        threads: super::threads::from_start(&argv),
+    };
     std::thread::spawn(move || {
-        run_cpal_audio(audio_rx, control, to_audio, telemetry, meter, buffer, boost);
+        run_cpal_audio(audio_rx, control, to_audio, telemetry, meter, options);
     });
 
     // 2. Spawn MIDI In Listener
@@ -44,15 +47,29 @@ pub fn start_audio_and_midi(active_keys: Arc<[AtomicBool; 128]>) -> AudioHandle 
     handle
 }
 
+/// Command line choices of the output stream.
+struct StreamOptions {
+    /// `--audio-buffer <frames>`; `None` keeps the driver default.
+    buffer_frames: Option<u32>,
+    /// Not `--no-thread-boost`.
+    boost: bool,
+    /// `--render-threads` / saved setting, resolved (`threads.rs`).
+    threads: usize,
+}
+
 fn run_cpal_audio(
     rx: Receiver<AudioCommand>,
     control: Option<Arc<ControlLink>>,
     to_audio: Sender<AudioCommand>,
     telemetry: Arc<TelemetryCell>,
     meter: Arc<AudioMeter>,
-    buffer_frames: Option<u32>,
-    boost: bool,
+    options: StreamOptions,
 ) {
+    let StreamOptions {
+        buffer_frames,
+        boost,
+        threads,
+    } = options;
     let bin = super::garbage::spawn_reaper();
     let host = cpal::default_host();
     let device = match host.default_output_device() {
@@ -108,6 +125,10 @@ fn run_cpal_audio(
         let mut cb = AudioCallback::new(engine, rx.clone(), channels, Arc::clone(&meter))
             .with_thread_boost(boost)
             .with_garbage(bin.clone());
+        if let Some(pool) = super::threads::pool_for(threads) {
+            cb = cb.with_render_pool(pool);
+        }
+        eprintln!("[Audio] {}", super::threads::describe(cb.render_threads()));
         let err_fn = |err| eprintln!("[Audio] Stream error: {}", err);
         let cfg = stream_config(base_config.clone(), frames);
         match sample_format {

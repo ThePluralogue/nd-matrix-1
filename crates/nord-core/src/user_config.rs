@@ -39,6 +39,15 @@ pub struct UserConfig {
         deserialize_with = "lenient_percent"
     )]
     pub text_scale_percent: Option<u32>,
+    /// Render threads of the desktop app's audio callback (D251): absent or `1` renders every
+    /// layer on the audio thread, `n` spreads the layers over the audio thread and `n - 1` workers.
+    /// `--render-threads` overrides it for one run; `nord_gui::audio::threads` clamps it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_percent"
+    )]
+    pub render_threads: Option<u32>,
 }
 
 /// A value that is not a non-negative whole number (`-5`, `150.5`, `"big"`, `null`) reads as absent,
@@ -276,6 +285,24 @@ mod tests {
         let old = load(&path).unwrap();
         assert_eq!(old.text_scale_percent, None);
         assert_eq!(old.os_update_path.as_deref(), Some("C:/a.exe"));
+    }
+
+    #[test]
+    fn the_render_thread_count_round_trips_and_a_bad_one_reads_as_absent() {
+        let path = tmp("threads");
+        let cfg = UserConfig {
+            render_threads: Some(4),
+            ..Default::default()
+        };
+        save(&path, &cfg).unwrap();
+        assert_eq!(load(&path).unwrap().render_threads, Some(4));
+        update(&path, |c| c.render_threads = None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("render_threads"), "{text}");
+        std::fs::write(&path, r#"{ "render_threads": "many", "engine": "hle" }"#).unwrap();
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.render_threads, None);
+        assert_eq!(cfg.engine.as_deref(), Some("hle"));
     }
 
     #[test]

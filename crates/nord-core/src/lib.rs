@@ -35,6 +35,7 @@ mod render_opts_arp;
 mod render_opts_fx_rate;
 mod render_opts_tick;
 mod render_opts_wave;
+pub mod render_threads_setting;
 pub mod sinc;
 pub mod store_cli;
 pub mod sweep;

@@ -1,6 +1,6 @@
 //! Command line of `ns4 bench --gui` (see [`crate::bench_gui`]).
 
-use crate::bench_gui::{breakdown_with, format_row, run_with, GuiBenchConfig};
+use crate::bench_gui::{breakdown_with, format_row, path_label, run_with, GuiBenchConfig};
 use crate::render_opts::FirmwareOptions;
 
 fn num<T: std::str::FromStr>(args: &[String], flag: &str) -> Result<Option<T>, String> {
@@ -31,6 +31,7 @@ pub fn parse(args: &[String]) -> Result<GuiBenchConfig, String> {
     cfg.warmup_blocks = num(args, "--warmup")?.unwrap_or(cfg.warmup_blocks);
     cfg.churn_every = num(args, "--churn")?.unwrap_or(cfg.churn_every);
     cfg.repeats = num(args, "--repeat")?.unwrap_or(cfg.repeats).max(1);
+    cfg.threads = num(args, "--threads")?.unwrap_or(cfg.threads).max(1);
     Ok(cfg)
 }
 
@@ -58,12 +59,20 @@ pub fn cli(args: &[String]) -> Result<String, String> {
         cfg.churn_every,
         cfg.options.summary(),
         fx,
-        format_row("render_frame path", &r),
+        format_row(&path_label(&cfg), &r),
         r.hash,
         r.peak,
         r.clamped,
         r.blocks * cfg.frames
     );
+    if cfg.threads > 1 {
+        out.push_str(&format!(
+            "\nrender threads {}: {} workers rendered {:.0}% of the layer tasks (the rest fell back to the rendering thread)",
+            cfg.threads,
+            cfg.threads - 1,
+            r.worker_share * 100.0
+        ));
+    }
     if cfg.churn_every > 0 {
         out.push_str(&format!(
             "\nkey-press blocks: mean {:.3} max {:.3} ms; other blocks: mean {:.3} ms",
@@ -118,6 +127,14 @@ mod tests {
         .unwrap();
         assert_eq!((c.layers, c.keys, c.frames, c.churn_every), (3, 20, 512, 8));
         assert_eq!(c.warmup_blocks, 5);
+        assert_eq!(c.threads, 1);
+        let c = parse(&a(&["bench", "--gui", "--threads", "0"])).unwrap();
+        assert_eq!(
+            c.threads, 1,
+            "a thread count below one is the per-frame path"
+        );
+        let c = parse(&a(&["bench", "--gui", "--threads", "3"])).unwrap();
+        assert_eq!(c.threads, 3);
     }
 
     #[test]
@@ -150,6 +167,23 @@ mod tests {
         assert!(
             t.contains("key-press blocks") && t.contains("Organ A only"),
             "{t}"
+        );
+        let p = cli(&a(&[
+            "bench",
+            "--gui",
+            "--layers",
+            "3",
+            "--keys",
+            "4",
+            "--blocks",
+            "6",
+            "--threads",
+            "2",
+        ]))
+        .unwrap();
+        assert!(
+            p.contains("render_block path, 2 threads") && p.contains("render threads 2: 1 workers"),
+            "{p}"
         );
     }
 }

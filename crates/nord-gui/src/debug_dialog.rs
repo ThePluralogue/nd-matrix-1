@@ -135,6 +135,8 @@ pub struct DebugDialogState {
     /// When set, the separate OS viewport requests focus on the next frame so clicking
     /// `OPEN .NS4B` / `DEBUG` / `? HELP` brings an already-open Settings window to the front.
     pub focus_requested: bool,
+    /// Render Threads card of the Audio & MIDI tab (`audio::threads`, D251).
+    pub render_threads: crate::audio::threads::ThreadsUi,
 }
 
 impl DebugDialogState {
@@ -343,6 +345,13 @@ fn render_dialog_contents(
                         }
                         crate::audio::meter_ui::show(ui, audio_handle.meter());
                     },
+                );
+                ui.add_space(10.0);
+                shadcn_card(
+                    ui,
+                    crate::audio::threads::CARD_TITLE,
+                    crate::audio::threads::CARD_DESC,
+                    |ui| dlg.render_threads.show(ui),
                 );
             }
             DebugTab::Library => {

@@ -11,6 +11,7 @@
 pub mod audio_out;
 pub mod auto_library;
 pub mod aux_pedal_params;
+pub mod block_render;
 mod core_sync;
 pub mod editor;
 pub mod firmware_params;
@@ -89,6 +90,9 @@ pub struct NdMatrix1Plugin {
     last_library_program: i32,
     /// Where the library comes from: the user's saved one, or what a test or tool sets.
     pub library_source: auto_library::LibrarySource,
+    /// Per-frame path, or the block-parallel render of the saved `render_threads` setting
+    /// (D251): built in `initialize`, dropped in `deactivate`.
+    pub renderer: block_render::BlockRenderer,
 }
 
 impl Default for NdMatrix1Plugin {
@@ -115,6 +119,7 @@ impl Default for NdMatrix1Plugin {
             library: None,
             last_library_program: -1,
             library_source: auto_library::LibrarySource::Saved,
+            renderer: block_render::BlockRenderer::serial(),
         }
     }
 }
@@ -256,6 +261,15 @@ impl Plugin for NdMatrix1Plugin {
         // An active instance gets a reaper thread (it frees what `process()` replaces); a plugin
         // that is only scanned never starts one.
         self.bin = spawn_reaper();
+        // The saved render-threads setting (`ns4 render-threads set N`): worker threads for the
+        // block-parallel render, or the per-frame path when nothing is saved (D251).
+        self.renderer = block_render::BlockRenderer::new(nord_gui::audio::threads::from_config());
+        auto_library::report(&format!(
+            "initialize: {} at {} Hz, max block {:?}",
+            nord_gui::audio::threads::describe(self.renderer.threads()),
+            buffer_config.sample_rate,
+            buffer_config.max_buffer_size
+        ));
         // The saved Nord OS update's WAVE tables, parsed off-thread and installed once per process.
         wave_tables::install_saved_in_background();
         // The saved sound library: the wanted program is decoded off-thread, queued, and
@@ -341,11 +355,12 @@ impl Plugin for NdMatrix1Plugin {
                     _ => None,
                 });
                 match aux_pair {
-                    Some((al, ar)) => audio_out::render_main_aux(&mut self.engine, ml, mr, al, ar),
-                    None => audio_out::render_main(&mut self.engine, ml, mr),
+                    Some((al, ar)) => self.renderer.main_aux(&mut self.engine, ml, mr, al, ar),
+                    None => self.renderer.main(&mut self.engine, ml, mr),
                 }
             } else if channels.len() == 1 {
-                audio_out::render_mono(&mut self.engine, &mut channels[0][range]);
+                self.renderer
+                    .mono(&mut self.engine, &mut channels[0][range]);
             }
 
             sample_idx = block_end;
@@ -357,7 +372,10 @@ impl Plugin for NdMatrix1Plugin {
         ProcessStatus::Normal
     }
 
-    fn deactivate(&mut self) {}
+    fn deactivate(&mut self) {
+        // The workers belong to the active stream; a re-activation builds them again.
+        self.renderer = block_render::BlockRenderer::serial();
+    }
 }
 
 impl ClapPlugin for NdMatrix1Plugin {

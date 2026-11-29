@@ -7,7 +7,7 @@
 //! the meter: late blocks, worst callback, slow callback gaps and the thread priority. It makes sound.
 //!
 //! `nd-matrix-1 --audio-probe 20 --backup <.ns4b> --program "Horizon Whl" --arp up --firmware-fx
-//! --keys 6 --audio-buffer 480 [--no-thread-boost]`
+//! --keys 6 --audio-buffer 480 [--no-thread-boost] [--render-threads N]`
 
 use super::buffer::{buffer_frames_from_args, clamp_buffer, stream_config, with_buffer_fallback};
 use super::callback::AudioCallback;
@@ -44,6 +44,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
     let keys: u8 = value(args, "--keys").unwrap_or(6);
     let layers: u8 = value(args, "--layers").unwrap_or(3);
     let boost = !args.iter().any(|a| a == "--no-thread-boost");
+    let threads = super::threads::from_start(args);
     let source = nord_core::bench_gui_prog::parse(args)?;
     let cfg = GuiBenchConfig {
         layers,
@@ -78,6 +79,9 @@ pub fn run(args: &[String]) -> Result<String, String> {
         let mut cb = AudioCallback::new(engine, rx.clone(), channels, Arc::clone(&meter))
             .with_thread_boost(boost)
             .with_garbage(bin.clone());
+        if let Some(pool) = super::threads::pool_for(threads) {
+            cb = cb.with_render_pool(pool);
+        }
         let stream_cfg = stream_config(base.clone(), frames);
         let err = |e| eprintln!("[probe] stream error: {e}");
         match format {
@@ -113,10 +117,11 @@ pub fn run(args: &[String]) -> Result<String, String> {
     drop(stream);
     let s = meter.snapshot();
     Ok(format!(
-        "[probe] {rate} Hz, {channels} ch, {format:?}, buffer {}, {secs} s, program {}, {}\n[probe] {}",
+        "[probe] {rate} Hz, {channels} ch, {format:?}, buffer {}, {secs} s, program {}, {}, {}\n[probe] {}",
         requested_buffer.map_or("driver default".to_string(), |n| format!("{n} frames")),
         source.as_ref().map_or("none", |s| s.entry.as_str()),
         cfg.options.summary(),
+        super::threads::describe(threads),
         s.summary()
     ))
 }

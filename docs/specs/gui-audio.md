@@ -1,6 +1,6 @@
 # GUI audio callback and underrun meter
 
-Checked: 2026-11-19. Code: `crates/nord-gui/src/audio/{callback,meter,meter_ui,io,priority,garbage,probe}.rs`, bench `crates/nord-core/src/bench_gui*.rs`.
+Checked: 2026-11-29. Code: `crates/nord-gui/src/audio/{callback,meter,meter_ui,io,priority,garbage,probe,threads}.rs`, `crates/nord-core/src/engine/parallel/`, bench `crates/nord-core/src/bench_gui*.rs`.
 
 ## Callback
 
@@ -9,7 +9,7 @@ Checked: 2026-11-19. Code: `crates/nord-gui/src/audio/{callback,meter,meter_ui,i
 | Step | Work |
 |---|---|
 | drain | `rx.try_recv()` loop, `apply_audio_command` (control ops that would allocate are dropped and counted) |
-| render | `Stage4Engine::render_frame()` per frame, x master volume 0.85, written as F32 or I16 |
+| render | `Stage4Engine::render_frame()` per frame, x master volume 0.85, written as F32 or I16; with `--render-threads N` (D251, below) `render_block_parallel` per device buffer instead, same samples |
 | publish | `publish_telemetry()` (seqlock write) |
 | record | `AudioMeter::record` |
 
@@ -61,6 +61,35 @@ Code: `audio/{priority,garbage,probe}.rs`, `audio/callback.rs`, `fx/master.rs`, 
 ### Program reload bench
 
 `ns4 bench --gui --backup <.ns4b> --program <entry> --reload N [--reload-pool K] [--program2 <entry>]` plays a chord, applies N programs in turn (the named ones, then K programs spread over the archive) with `apply_program` and times the call and the three blocks after it: the cost of a program change inside the callback and of the stages it builds lazily.
+
+## Block-parallel render (D251, `--render-threads`)
+
+Code: `crates/nord-core/src/engine/parallel/{mod,job,pool}.rs`, `mix.rs` (shared per-frame helpers), `crates/nord-gui/src/audio/{threads,callback}.rs`, bench `bench_gui.rs` (`--threads`).
+
+The whole engine renders on the audio thread, so a big chord on a layered program overruns one core (the 7 layer rows below). `Stage4Engine::render_block_parallel(pool, out)` renders a device buffer as a block instead, bit-identical to `render_frame_multi` per frame:
+
+| Step | Thread | Work |
+|---|---|---|
+| pre-pass | audio | per frame, serial order: master clock, triple pedal tap age, synth clock sync (the tempo is block-constant; nothing a layer renders reads the rest) |
+| layer tasks | workers + audio | six tasks claimed from an atomic counter: Organ A + B (B borrows A's tonewheel cache, the trigger delays start notes on both, swell), Piano A, Piano B, Synth A, B, C (each with its morph set-up). A task renders its layers frame by frame and runs its FX racks into the pool's scratch (post-FX stereo per layer, 2048 frames at most; longer buffers go in chunks) |
+| post-pass | audio | per frame, layer order: faders, output routing, rotary bus, shared reverb, volume pedal, master bus, trims (`route_layer` / `finish_frame`, the same code as the serial path) |
+
+- **Why identical:** every step runs the serial per-frame code; the layers never read each other; controllers, pedals and tempo change only between callbacks. `engine::parallel::tests` compares 3 workers, 0 workers, odd and over-long blocks against the serial render over several blocks with MIDI in between (seven layers, `TO ROTARY`, global reverb, morphs, swell, volume, `Low` trigger, KB Sync): equal to the bit. `ns4 bench --gui --threads N` prints the same hash for every `N`.
+- **Real-time safety:** pool threads and scratch are built with the stream; per block the audio thread writes a job of raw pointers, bumps a generation counter, `unpark`s the workers (an atomic swap unless a worker is parked), claims tasks itself, then spins until the done counter reaches six. No lock, no allocation. A worker spins 200 us for the next block, then parks; a worker that is asleep or late claims nothing, so the audio thread renders those tasks and the block always completes (worst case: the serial render plus one wake call per worker). A task a late worker already holds cannot be taken back: that is the remaining tail risk, bounded by one layer's block.
+- **Workers:** `priority::boost_current_thread` on each (TIME_CRITICAL + MMCSS Pro Audio on Windows). At most 6 render threads (one per task); clamped to the CPU count.
+- **Surfaces:** `nd-matrix-1 --render-threads N` (also `--audio-probe`), saved `render_threads` in `<config dir>/ns4/config.json` (flag wins; `ns4 render-threads set <1..6> | status | clear`, `render_threads_setting.rs`), the Render Threads card in Studio Settings > Audio & MIDI (edits the saved value, applies at the next start, shows this start's value), `[Audio] render threads N (...)` on stderr at start. The VST3 / CLAP plugin reads the same saved value in `initialize` (`docs/specs/daw-plugin.md`). Default 1: the per-frame path, unchanged.
+
+Bench (`ns4 bench --gui --layers 7 --keys 20 --threads N`, 3000 blocks of 128 frames, 48 kHz, 2026-11-29, 12-core Windows host busy with other work; ms per block):
+
+| Threads | mean | p50 | p99 | max | late of 3000 | tasks on workers |
+|---|---|---|---|---|---|---|
+| 1 (`render_frame` path) | 2.287 | 2.102 | 4.117 | 6.096 | 686 | - |
+| 2 | 1.258 | 1.169 | 1.880 | 2.228 | 0 | 53 % |
+| 3 | 1.134 | 1.060 | 1.877 | 3.047 | 5 | 66 % |
+| 4 | 0.979 | 0.981 | 1.920 | 4.100 | 7 | 69 % |
+| 6 | 0.995 | 0.997 | 1.509 | 2.707 | 1 | 84 % |
+
+3 layers, 20 keys: 1.819 ms mean, 128 late at 1 thread; 0.744 ms, none late at 3. Real callback (`nd-matrix-1 --audio-probe 8 --layers 7 --keys 20`, driver default 480 frames, same host, quiet): load 48 % (mean 4.81 / worst 11.35 ms, 1 late of 800) at 1 thread; load 19 % (mean 1.90 / worst 2.93 ms, none late) with `--render-threads 4`; 88 keys 51 % to 19 %. 7 layers, 88 keys: 3.046 ms mean, p99 6.4, 1736 late at 1 thread; 1.318 ms, p99 2.8, 39 late at 4. The floor near 1 ms is the longest task (the organ pair or the busiest synth): a finer split (Organ B without the shared cache, which the organ documents as bit-identical) is the next lever.
 
 ## Engine selection (D246, `ns4-lle7`)
 
